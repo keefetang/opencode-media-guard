@@ -1,0 +1,80 @@
+# AGENTS.md -- opencode-media-guard
+
+## What This Is
+
+An OpenCode plugin (v0.1.0, beta) that enforces Anthropic's image API limits (dimensions, byte size, count) by intercepting tool results and blocking oversized or over-budget images before they enter the session context. Provides approximate context usage tracking and a compact tool for budget recovery.
+
+## Architecture
+
+Single module (`media-protection.ts`) implements five plugin hooks, one custom tool, and one event handler. Shared utilities handle dimension extraction (`image-utils.ts`), limit resolution (`provider-limits.ts`), and token counting (`tokenizer.ts`).
+
+Entry point: `src/index.ts` exports a plugin function that registers all hooks, tools, and the event handler.
+
+## Source Files
+
+| File | Lines | Purpose |
+|------|-------|---------|
+| `src/index.ts` | ~30 | Plugin entry point -- resolves limits, wires hooks/tools/events |
+| `src/media-protection.ts` | ~800 | Layers 1-5, compact tool, session.idle event handler |
+| `src/image-utils.ts` | ~140 | Dimension extraction from base64 data URLs via `image-size` |
+| `src/provider-limits.ts` | ~130 | Anthropic limits, env var overrides, `ResolvedLimits` and `LogFn` types |
+| `src/tokenizer.ts` | ~240 | Zero-dependency BPE tokenizer using Claude's published vocabulary (2023) |
+| `src/claude-bpe.json` | 680KB | Claude's BPE vocabulary (from `@anthropic-ai/tokenizer` v0.0.4, July 2023) |
+
+## Plugin Hooks
+
+| Hook | Layer | Purpose |
+|------|-------|---------|
+| `tool.execute.before` | 1 | Log screenshot tool activity (debug only) |
+| `tool.execute.after` | 2 | Hard-block oversized/over-budget/over-size images, save to disk, replace inline |
+| `experimental.chat.messages.transform` | 3 | Count all images (including user-attached) and text tokens (read-only scan) |
+| `experimental.session.compacting` | 4 | Inject guidance so screenshot observations survive compaction |
+| `experimental.chat.system.transform` | 5 | Inject image budget + context usage into system prompt |
+
+### Custom Tools
+
+| Tool | Purpose |
+|------|---------|
+| `media_guard_compact` | Reset image budget counter, schedule deferred compaction via session.idle |
+
+### Event Handler
+
+Listens for `session.idle` events. When the compact tool has been called, fires `session.summarize()` after the model finishes responding -- avoids the deadlock from calling summarize inside a tool.
+
+## Conventions
+
+- Pure JS only -- zero native dependencies. Runtime deps: `@opencode-ai/plugin`, `image-size`
+- Source ships as `.ts` -- Bun transpiles natively, no build step
+- Anthropic limits as defaults, env var overrides for emergency changes
+- Use `image-size` for dimensions. Decode only first ~8KB of base64 (header-only). JPEG fallback to full decode if header fails.
+- Oversized/blocked images saved to `~/opencode-media-guard/media-guard-<timestamp>-<random>-<tool>.<ext>`
+- Never silently swallow errors. All hooks wrapped in try/catch. Use `client.app.log()` for diagnostics.
+- Layer 2 modifications persist (tool.execute.after supports mutation). Layer 3 is read-only (platform limitation).
+- Tokenizer is approximate (2023 vocabulary), display-only. No enforcement depends on token counts.
+- `sessionImageCount` only increases via Layer 3 sync (never decreases). Only the compact tool resets it.
+- Dimension threshold uses `>` (strictly greater than) for the multi-image 2000px limit, matching Anthropic's "more than 20 images" wording.
+- Pending compactions tracked via `Set<string>` to handle concurrent sessions.
+
+## Testing
+
+Manual testing with Chrome DevTools screenshots:
+
+```
+opencode --print-logs --log-level DEBUG
+```
+
+1. Take a viewport screenshot -- should pass through, token count logged
+2. Set `MEDIA_GUARD_MAX_CONTEXT_IMAGES=2` and take 3 screenshots -- 3rd should be hard-blocked with placeholder
+3. Check system prompt shows Media Guard budget status (INFO/WARNING/CRITICAL)
+4. Call `media_guard_compact` -- should reset counter
+5. Take another screenshot after compact -- should pass through
+6. For oversized images: emulate a high-DPR viewport (e.g., `1500x500x6` = 9000px wide) to trigger dimension block
+
+## Known Platform Limitations
+
+- `experimental.chat.messages.transform`: fires but mutations are NOT applied by OpenCode. Used read-only for image/token counting.
+- `experimental.chat.system.transform`: undocumented but confirmed working.
+- `session.summarize()` deadlocks when called synchronously from a tool. Workaround: deferred via `session.idle`.
+- Chrome DevTools MCP fullPage screenshots of very long pages save to a temp file -- image data never reaches plugin hooks.
+- WeakMap token cache produces 0 hits (OpenCode creates fresh objects per hook call). Needs content-hash cache or removal in v0.2.0.
+- Tokenizer vocabulary is from July 2023 -- may not exactly match current Claude models.
