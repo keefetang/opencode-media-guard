@@ -70,6 +70,15 @@ opencode --print-logs --log-level DEBUG
 5. Take another screenshot after compact -- should pass through
 6. For oversized images: emulate a high-DPR viewport (e.g., `1500x500x6` = 9000px wide) to trigger dimension block
 
+## Git Conventions
+
+- **Always confirm with the user before pushing to remote.** No autonomous pushes.
+- **Squash related commits before pushing** when possible — keep the history clean and meaningful.
+- **Force push is allowed** for the repo admin but should be used deliberately (e.g., squashing before push, not after).
+- **CI:** `tsc --noEmit` runs on every push to main and on PRs. Auto-publish to npm on version tags (`v*`).
+- **Dependabot:** Patch/minor PRs can be merged if CI passes. Major version bumps should be tested locally first.
+- **Releasing:** See `RELEASING.md` (local, gitignored) for the full tag-and-publish workflow.
+
 ## Known Platform Limitations
 
 - `experimental.chat.messages.transform`: fires but mutations are NOT applied by OpenCode. Used read-only for image/token counting.
