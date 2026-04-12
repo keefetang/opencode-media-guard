@@ -2,7 +2,7 @@
 
 ## What This Is
 
-An OpenCode plugin (v0.1.0, beta) that enforces Anthropic's image API limits (dimensions, byte size, count) by intercepting tool results and blocking oversized or over-budget images before they enter the session context. Provides approximate context usage tracking and a compact tool for budget recovery.
+An OpenCode plugin that enforces Anthropic's image API limits (dimensions, byte size, count) by intercepting tool results and blocking oversized or over-budget images before they enter the session context. Provides approximate context usage tracking and a compact tool for budget recovery.
 
 ## Architecture
 
