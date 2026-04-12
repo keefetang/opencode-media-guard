@@ -29,13 +29,6 @@ const SCREENSHOT_TOOL_PATTERNS: readonly string[] = [
   "xcodebuildmcp_screenshot",
 ];
 
-/**
- * Regex for locating data:image data URLs within arbitrary strings.
- * MIME subtype class covers compound types like "svg+xml" and "vnd.microsoft.icon".
- * Base64 payload class is the standard base64 alphabet plus padding.
- */
-const DATA_URL_REGEX = /data:image\/[a-zA-Z0-9.+_-]+;base64,[A-Za-z0-9+/=]+/g;
-
 // ---------------------------------------------------------------------------
 // Helper types — structural shapes for hook parameters that extend the
 // published @opencode-ai/plugin types at runtime.
@@ -113,17 +106,18 @@ function mimeToExtension(mimeType: string): string {
 /**
  * Find all `data:image/…;base64,…` data URLs in a string.
  * Returns matches with their start/end offsets so callers can splice.
+ *
+ * The regex is declared locally to avoid shared `/g` state across concurrent
+ * calls — a module-level stateful regex with `lastIndex` would be a concurrency
+ * hazard if an `await` were ever introduced inside this function.
  */
 function findDataUrlsInString(
   text: string,
 ): Array<{ dataUrl: string; startIndex: number; endIndex: number }> {
   const results: Array<{ dataUrl: string; startIndex: number; endIndex: number }> = [];
-  // DATA_URL_REGEX has the /g flag, which makes it stateful — lastIndex persists
-  // between calls. Without this reset, a second call would start matching from
-  // where the previous call left off, silently missing data URLs at the start.
-  DATA_URL_REGEX.lastIndex = 0;
+  const dataUrlRegex = /data:image\/[a-zA-Z0-9.+_-]+;base64,[A-Za-z0-9+/=]+/g;
   let match: RegExpExecArray | null;
-  while ((match = DATA_URL_REGEX.exec(text)) !== null) {
+  while ((match = dataUrlRegex.exec(text)) !== null) {
     results.push({
       dataUrl: match[0],
       startIndex: match.index,
@@ -248,10 +242,11 @@ export function createMediaProtection(
           continue;
         }
 
-        // Dimension check — use stricter limit when above multi-image threshold.
-        // Strictly greater-than (not >=) matches Anthropic's wording: "If you
-        // submit more than 20 images" — the 21st image triggers the stricter limit.
-        const dimLimit2a = sessionImageCount > limits.multiThreshold
+        // Dimension check — use stricter limit when at or above multi-image threshold.
+        // >= because sessionImageCount has not yet been incremented for this image —
+        // when the 21st image arrives, sessionImageCount is still 20, so >= 20 correctly
+        // applies the stricter 2000px multi-image limit to that image.
+        const dimLimit2a = sessionImageCount >= limits.multiThreshold
           ? limits.maxDimensionMulti
           : limits.maxDimensionSingle;
         const result2a = await processOversizedImage(
@@ -292,8 +287,8 @@ export function createMediaProtection(
             continue;
           }
 
-          // Dimension check — use stricter limit when above multi-image threshold
-          const dimLimit2b = sessionImageCount > limits.multiThreshold
+          // Dimension check — use stricter limit when at or above multi-image threshold
+          const dimLimit2b = sessionImageCount >= limits.multiThreshold
             ? limits.maxDimensionMulti
             : limits.maxDimensionSingle;
           const result2b = await processOversizedImage(
@@ -346,9 +341,10 @@ export function createMediaProtection(
           continue;
         }
 
-        // Dimension check — use stricter limit when above multi-image threshold.
-        // Anthropic: "If you submit more than 20 images" → strictly greater than.
-        const dimLimit = sessionImageCount > limits.multiThreshold
+        // Dimension check — use stricter limit when at or above multi-image threshold.
+        // >= because sessionImageCount is pre-increment — the 21st image arrives
+        // when sessionImageCount is still 20, so >= 20 correctly applies the stricter limit.
+        const dimLimit = sessionImageCount >= limits.multiThreshold
           ? limits.maxDimensionMulti
           : limits.maxDimensionSingle;
         const result2c = await processOversizedImage(
@@ -749,8 +745,9 @@ async function processOversizedImage(
 
   if (dims === null) {
     // Cannot determine dimensions — treat as potentially oversized to be safe.
-    // Log the failure and replace with a generic placeholder.
-    log("warn", `Could not extract dimensions from image in ${toolName} — treating as oversized for safety.`);
+    // Include byte size so users can diagnose why a small image was blocked.
+    const bytes = estimateBase64Bytes(dataUrl);
+    log("warn", `blocked image from ${toolName}: unknown dimensions (estimated ${formatBytes(bytes)} bytes), treating as potentially oversized`);
     const replacement = await saveAndReplace(dataUrl, toolName, null, maxDimension, log);
     return { replacement, dims: null };
   }

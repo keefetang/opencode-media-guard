@@ -52,7 +52,7 @@ Listens for `session.idle` events. When the compact tool has been called, fires 
 - Layer 2 modifications persist (tool.execute.after supports mutation). Layer 3 is read-only (platform limitation).
 - Tokenizer is approximate (2023 vocabulary), display-only. No enforcement depends on token counts.
 - `sessionImageCount` only increases via Layer 3 sync (never decreases). Only the compact tool resets it.
-- Dimension threshold uses `>` (strictly greater than) for the multi-image 2000px limit, matching Anthropic's "more than 20 images" wording.
+- Dimension threshold uses `>=` (greater than or equal) for the multi-image 2000px limit. Since `sessionImageCount` is pre-increment at check time, `>= 20` correctly applies the stricter limit to the 21st image (when count is still 20).
 - Pending compactions tracked via `Set<string>` to handle concurrent sessions.
 
 ## Testing
