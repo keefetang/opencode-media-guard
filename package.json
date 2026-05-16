@@ -1,6 +1,6 @@
 {
   "name": "opencode-media-guard",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "OpenCode plugin that enforces Anthropic's image API limits — dimensions, byte size, count — with context usage tracking",
   "type": "module",
   "main": "src/index.ts",
@@ -29,7 +29,7 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@opencode-ai/plugin": "^1.4.3",
+    "@opencode-ai/plugin": "^1.15.0",
     "image-size": "^2.0.2"
   },
   "engines": {

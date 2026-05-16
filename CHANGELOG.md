@@ -3,6 +3,18 @@
 All notable changes to this project will be documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [0.2.0] - 2026-05-16
+
+### Changed
+- **Replaced BPE tokenizer with chars/4 heuristic** — removed `tokenizer.ts` (242 lines) and `claude-bpe.json` (680KB). Token counts are display-only; the heuristic is comparably accurate for this purpose. Drops 93% of package size.
+- **Extracted closure state into MediaGuard class** — `createMediaProtection` now instantiates a class instead of closing over mutable variables. Hook handlers are arrow-function properties (preserving `this` binding). Stateless helpers remain module-level functions. Prepares the codebase for automated testing.
+- **Removed WeakMap token cache** — was producing 0 cache hits (OpenCode creates fresh objects per hook call). With chars/4, caching is unnecessary.
+- **Updated `@opencode-ai/plugin`** from `^1.4.3` to `^1.15.0`
+
+### Removed
+- `src/tokenizer.ts` — BPE tokenizer implementation
+- `src/claude-bpe.json` — Claude's BPE vocabulary file (680KB)
+
 ## [0.1.2] - 2026-04-12
 
 ### Fixed

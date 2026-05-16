@@ -91,7 +91,7 @@ All defaults match Anthropic's current API limits. Override via environment vari
 ## Known Limitations
 
 - **User-attached images are counted but not blocked.** Images you attach via `--file` or drag-drop count toward the budget, but the plugin can't intercept them at entry. Budget enforcement applies to subsequent tool screenshots.
-- **Token counts are approximate.** Text tokens use a BPE tokenizer based on Claude's published vocabulary (2023), which may not exactly match current models. Image tokens use Anthropic's formula. No enforcement depends on token counts — they're display-only.
+- **Token counts are approximate.** Text tokens use a chars/4 heuristic. Image tokens use Anthropic's formula. No enforcement depends on token counts — they're display-only.
 - **FullPage screenshots of very long pages** may be saved to a temp file by Chrome DevTools before the plugin sees them.
 
 ## Stability (v0.1.0)
@@ -110,7 +110,7 @@ If experimental hooks break, the plugin degrades gracefully — images are still
 | `experimental.chat.messages.transform` | Undocumented | No user-image counting | Low |
 | `session.idle` event | Undocumented | No auto-compaction | Low — manual `/compact` works |
 | Bun runtime | Stable | Plugin won't load | Would need build step |
-| Claude tokenizer vocab (2023) | Stale | Less accurate counts | Display-only, no enforcement impact |
+| Token count heuristic (chars/4) | Approximate | Less accurate counts | Display-only, no enforcement impact |
 | Anthropic API limits | Current | Defaults may drift | All overridable via env vars |
 
 </details>

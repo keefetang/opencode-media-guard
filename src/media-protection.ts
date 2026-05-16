@@ -15,7 +15,6 @@ import {
   type ImageDimensions,
 } from "./image-utils.js";
 import type { ResolvedLimits, LogFn } from "./provider-limits.js";
-import { countTokens } from "./tokenizer.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -49,6 +48,15 @@ interface ToolAfterOutput {
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+/**
+ * Estimate token count from text length.
+ * Uses the standard chars/4 heuristic — comparably accurate to a full BPE
+ * tokenizer for display purposes. Token counts are never used for enforcement.
+ */
+function estimateTokens(text: string): number {
+  return text ? Math.ceil(text.length / 4) : 0;
+}
 
 /**
  * Estimate token cost for an image from pre-extracted dimensions.
@@ -155,65 +163,57 @@ export interface MediaProtectionResult {
   event: NonNullable<Hooks["event"]>;
 }
 
-/**
- * Create the media protection hook handlers and tools.
- *
- * @param ctx - Plugin context from the `init` callback.
- * @param limits - Resolved provider limits (call `resolveLimits()` once at init).
- * @returns Hooks for the plugin system and tools for the tool registry.
- */
-export function createMediaProtection(
-  ctx: PluginInput,
-  limits: ResolvedLimits,
-): MediaProtectionResult {
-  const log: LogFn = (level, message) => {
-    void ctx.client.app.log({
-      body: { service: "media-guard", level, message },
-    });
-  };
+// ---------------------------------------------------------------------------
+// MediaGuard class — encapsulates session state and hook handlers
+// ---------------------------------------------------------------------------
 
+/**
+ * Core media protection logic. Manages session-lifetime state (image counts,
+ * token estimates, pending compactions) and exposes hook handlers as methods.
+ *
+ * Stateless helpers (`checkImageLimits`, `processOversizedImage`, etc.) remain
+ * module-level functions — they receive state via parameters, not `this`.
+ */
+class MediaGuard {
   /** Running count of images that have passed through Layer 2 in this session. */
-  let sessionImageCount = 0;
+  sessionImageCount = 0;
 
   /** Cumulative estimated image tokens in this session. */
-  let sessionImageTokens = 0;
+  sessionImageTokens = 0;
 
   /** Total estimated text tokens from last Layer 3 scan (updated every API call). */
-  let sessionTextTokens = 0;
-
-  /** Assumed context window size for percentage display. Overridable via env. */
-  const contextWindowTokens = limits.maxContextWindowTokens ?? 200_000;
+  sessionTextTokens = 0;
 
   /** Session IDs awaiting deferred compaction. The event handler fires compaction when a matching session goes idle. */
-  const pendingCompactions = new Set<string>();
+  readonly pendingCompactions = new Set<string>();
 
-  /**
-   * Cache for Layer 3 token counting. Keyed on the message part object reference
-   * (text parts and completed tool state objects). Parts persist as object references
-   * between API calls, so a WeakMap lets us skip `countTokens()` for already-counted
-   * parts — only new/changed parts incur the cost.
-   *
-   * WeakMap ensures automatic cleanup when OpenCode garbage-collects old message
-   * parts (e.g., after compaction).
-   */
-  const tokenCountCache = new WeakMap<object, number>();
+  /** Assumed context window size for percentage display. Overridable via env. */
+  private readonly contextWindowTokens: number;
+
+  constructor(
+    private readonly ctx: PluginInput,
+    private readonly limits: ResolvedLimits,
+    private readonly log: LogFn,
+  ) {
+    this.contextWindowTokens = limits.maxContextWindowTokens ?? 200_000;
+  }
 
   // -----------------------------------------------------------------------
   // Layer 1: Awareness — log screenshot tool activity
   // -----------------------------------------------------------------------
-  const toolExecuteBefore: Hooks["tool.execute.before"] = async (input, output) => {
+  readonly toolExecuteBefore: NonNullable<Hooks["tool.execute.before"]> = async (input, _output) => {
     if (!isScreenshotTool(input.tool)) return;
 
-    const args = output.args as Record<string, unknown> | undefined;
+    const args = _output.args as Record<string, unknown> | undefined;
     if (args?.["fullPage"] === true) {
-      log("info", `Full-page screenshot requested via ${input.tool} — will be processed by capture detection.`);
+      this.log("info", `Full-page screenshot requested via ${input.tool} — will be processed by capture detection.`);
     }
   };
 
   // -----------------------------------------------------------------------
   // Layer 2: Capture Detection — save oversized images to disk, replace inline
   // -----------------------------------------------------------------------
-  const toolExecuteAfter: Hooks["tool.execute.after"] = async (input, output) => {
+  readonly toolExecuteAfter: NonNullable<Hooks["tool.execute.after"]> = async (input, output) => {
     // Widen to our extended type — runtime object may include attachments
     const extOutput = output as ToolAfterOutput;
 
@@ -229,9 +229,9 @@ export function createMediaProtection(
         const limitBlock = await checkImageLimits(
           match.dataUrl,
           input.tool,
-          sessionImageCount,
-          limits,
-          log,
+          this.sessionImageCount,
+          this.limits,
+          this.log,
         );
         if (limitBlock !== null) {
           // Blocked — do NOT increment sessionImageCount
@@ -246,14 +246,14 @@ export function createMediaProtection(
         // >= because sessionImageCount has not yet been incremented for this image —
         // when the 21st image arrives, sessionImageCount is still 20, so >= 20 correctly
         // applies the stricter 2000px multi-image limit to that image.
-        const dimLimit2a = sessionImageCount >= limits.multiThreshold
-          ? limits.maxDimensionMulti
-          : limits.maxDimensionSingle;
+        const dimLimit2a = this.sessionImageCount >= this.limits.multiThreshold
+          ? this.limits.maxDimensionMulti
+          : this.limits.maxDimensionSingle;
         const result2a = await processOversizedImage(
           match.dataUrl,
           input.tool,
           dimLimit2a,
-          log,
+          this.log,
         );
         if (result2a.replacement !== null) {
           extOutput.output =
@@ -261,10 +261,10 @@ export function createMediaProtection(
             result2a.replacement +
             extOutput.output.slice(match.endIndex);
         } else {
-          sessionImageCount++;
+          this.sessionImageCount++;
           const tokens = imageTokensFromDims(result2a.dims);
-          sessionImageTokens += tokens;
-          log("info", `Image passed through in tool output (${sessionImageCount} total, ~${tokens} tokens, ~${sessionImageTokens} cumulative).`);
+          this.sessionImageTokens += tokens;
+          this.log("info", `Image passed through in tool output (${this.sessionImageCount} total, ~${tokens} tokens, ~${this.sessionImageTokens} cumulative).`);
         }
       }
     }
@@ -277,9 +277,9 @@ export function createMediaProtection(
           const limitBlock = await checkImageLimits(
             attachment.url,
             input.tool,
-            sessionImageCount,
-            limits,
-            log,
+            this.sessionImageCount,
+            this.limits,
+            this.log,
           );
           if (limitBlock !== null) {
             // Blocked — do NOT increment sessionImageCount
@@ -288,22 +288,22 @@ export function createMediaProtection(
           }
 
           // Dimension check — use stricter limit when at or above multi-image threshold
-          const dimLimit2b = sessionImageCount >= limits.multiThreshold
-            ? limits.maxDimensionMulti
-            : limits.maxDimensionSingle;
+          const dimLimit2b = this.sessionImageCount >= this.limits.multiThreshold
+            ? this.limits.maxDimensionMulti
+            : this.limits.maxDimensionSingle;
           const result2b = await processOversizedImage(
             attachment.url,
             input.tool,
             dimLimit2b,
-            log,
+            this.log,
           );
           if (result2b.replacement !== null) {
             attachment.url = result2b.replacement;
           } else {
-            sessionImageCount++;
+            this.sessionImageCount++;
             const tokens = imageTokensFromDims(result2b.dims);
-            sessionImageTokens += tokens;
-            log("info", `Image passed through in attachment (${sessionImageCount} total, ~${tokens} tokens, ~${sessionImageTokens} cumulative).`);
+            this.sessionImageTokens += tokens;
+            this.log("info", `Image passed through in attachment (${this.sessionImageCount} total, ~${tokens} tokens, ~${this.sessionImageTokens} cumulative).`);
           }
         }
       }
@@ -322,7 +322,7 @@ export function createMediaProtection(
         if (!item || item.type !== "image" || typeof item.data !== "string" || typeof item.mimeType !== "string") {
           continue;
         }
-        log("info", `MCP image content detected in ${input.tool} — checking limits.`);
+        this.log("info", `MCP image content detected in ${input.tool} — checking limits.`);
 
         // Construct data URL once — reused for both limit checks and dimension processing.
         const dataUrl = `data:${item.mimeType};base64,${item.data}`;
@@ -331,9 +331,9 @@ export function createMediaProtection(
         const limitBlock = await checkImageLimits(
           dataUrl,
           input.tool,
-          sessionImageCount,
-          limits,
-          log,
+          this.sessionImageCount,
+          this.limits,
+          this.log,
         );
         if (limitBlock !== null) {
           // Blocked — do NOT increment sessionImageCount
@@ -344,14 +344,14 @@ export function createMediaProtection(
         // Dimension check — use stricter limit when at or above multi-image threshold.
         // >= because sessionImageCount is pre-increment — the 21st image arrives
         // when sessionImageCount is still 20, so >= 20 correctly applies the stricter limit.
-        const dimLimit = sessionImageCount >= limits.multiThreshold
-          ? limits.maxDimensionMulti
-          : limits.maxDimensionSingle;
+        const dimLimit = this.sessionImageCount >= this.limits.multiThreshold
+          ? this.limits.maxDimensionMulti
+          : this.limits.maxDimensionSingle;
         const result2c = await processOversizedImage(
           dataUrl,
           input.tool,
           dimLimit,
-          log,
+          this.log,
         );
         if (result2c.replacement !== null) {
           // Replace image content item with text content item.
@@ -360,10 +360,10 @@ export function createMediaProtection(
           content[i] = { type: "text", text: result2c.replacement };
         } else {
           // Image passed through — increment session counter
-          sessionImageCount++;
+          this.sessionImageCount++;
           const tokens = imageTokensFromDims(result2c.dims);
-          sessionImageTokens += tokens;
-          log("info", `Image passed through (${sessionImageCount} total, ~${tokens} tokens, ~${sessionImageTokens} cumulative).`);
+          this.sessionImageTokens += tokens;
+          this.log("info", `Image passed through (${this.sessionImageCount} total, ~${tokens} tokens, ~${this.sessionImageTokens} cumulative).`);
         }
       }
     }
@@ -371,10 +371,10 @@ export function createMediaProtection(
     // 2d. Append budget warning when a screenshot passes through and budget is low.
     // At 0 remaining: no warning needed — images are already hard-blocked by checkImageLimits.
     // At ≤3 remaining: warn so the model can plan ahead.
-    if (isScreenshotTool(input.tool) && sessionImageCount > 0) {
-      const remaining = limits.maxContextImages - sessionImageCount;
+    if (isScreenshotTool(input.tool) && this.sessionImageCount > 0) {
+      const remaining = this.limits.maxContextImages - this.sessionImageCount;
       if (remaining > 0 && remaining <= 3) {
-        extOutput.output += `\n\n⚠️ Media Guard: ${remaining} image${remaining === 1 ? '' : 's'} remaining in budget (${sessionImageCount}/${limits.maxContextImages}). Let the user know that compaction will be needed soon if more screenshots are taken.`;
+        extOutput.output += `\n\n⚠️ Media Guard: ${remaining} image${remaining === 1 ? '' : 's'} remaining in budget (${this.sessionImageCount}/${this.limits.maxContextImages}). Let the user know that compaction will be needed soon if more screenshots are taken.`;
       }
     }
   };
@@ -396,13 +396,11 @@ export function createMediaProtection(
   // All enforcement happens in Layer 2 (tool.execute.after) which does support
   // mutations.
   // -----------------------------------------------------------------------
-  const chatMessagesTransform: Hooks["experimental.chat.messages.transform"] =
+  readonly chatMessagesTransform: NonNullable<Hooks["experimental.chat.messages.transform"]> =
     async (_input, output) => {
     try {
       let imageCount = 0;
       let textTokensThisScan = 0;
-      let cacheHits = 0;
-      let cacheMisses = 0;
 
       for (const msg of output.messages) {
         if (!msg) continue;
@@ -421,16 +419,7 @@ export function createMediaProtection(
             if (toolPart.state.status === "completed") {
               const completed = toolPart.state;
               if (completed.output) {
-                // Cache on the completed state object (persists between API calls)
-                let tokens = tokenCountCache.get(completed);
-                if (tokens === undefined) {
-                  tokens = countTokens(completed.output);
-                  tokenCountCache.set(completed, tokens);
-                  cacheMisses++;
-                } else {
-                  cacheHits++;
-                }
-                textTokensThisScan += tokens;
+                textTokensThisScan += estimateTokens(completed.output);
               }
               if (Array.isArray(completed.attachments)) {
                 for (const att of completed.attachments) {
@@ -442,19 +431,11 @@ export function createMediaProtection(
             }
           }
 
-          // Count text tokens in text parts (cached by part object reference)
+          // Count text tokens in text parts
           if (part.type === "text") {
             const textPart = part as Extract<Part, { type: "text" }>;
             if (textPart.text) {
-              let tokens = tokenCountCache.get(textPart);
-              if (tokens === undefined) {
-                tokens = countTokens(textPart.text);
-                tokenCountCache.set(textPart, tokens);
-                cacheMisses++;
-              } else {
-                cacheHits++;
-              }
-              textTokensThisScan += tokens;
+              textTokensThisScan += estimateTokens(textPart.text);
             }
           }
         }
@@ -464,29 +445,23 @@ export function createMediaProtection(
       // Never decrease: the budget is session-lifetime, not "currently in context."
       // After compaction removes old messages, Layer 3 sees fewer images, but the
       // budget shouldn't silently refill — only the compact tool resets the counter.
-      if (imageCount > sessionImageCount) {
-        log("info", `Context scan: image count ${sessionImageCount} → ${imageCount} (includes user-attached images).`);
-        sessionImageCount = imageCount;
+      if (imageCount > this.sessionImageCount) {
+        this.log("info", `Context scan: image count ${this.sessionImageCount} → ${imageCount} (includes user-attached images).`);
+        this.sessionImageCount = imageCount;
       }
-      sessionTextTokens = textTokensThisScan;
+      this.sessionTextTokens = textTokensThisScan;
 
-      // Diagnostic: token cache effectiveness. If cache hits drop to 0 on every
-      // scan, OpenCode may have changed to reconstruct message objects (breaking
-      // the WeakMap identity assumption). The optimization degrades gracefully
-      // to pre-cache behavior — no correctness impact, just no perf benefit.
-      if (cacheHits + cacheMisses > 0) {
-        log("debug", `Context scan: ${imageCount} images, ~${textTokensThisScan} text tokens (token cache: ${cacheHits}/${cacheHits + cacheMisses} hits).`);
-      }
+      this.log("debug", `Context scan: ${imageCount} images, ~${textTokensThisScan} text tokens.`);
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      log("error", `Context scan failed: ${errMsg}. Token counts may be stale.`);
+      this.log("error", `Context scan failed: ${errMsg}. Token counts may be stale.`);
     }
     };
 
   // -----------------------------------------------------------------------
   // Layer 4: Compaction Enhancement — inject context for better summaries
   // -----------------------------------------------------------------------
-  const sessionCompacting: Hooks["experimental.session.compacting"] = async (_input, output) => {
+  readonly sessionCompacting: NonNullable<Hooks["experimental.session.compacting"]> = async (_input, output) => {
     output.context.push(
       `## Media Context
 This session contained screenshots and images that were managed by the media-guard plugin.
@@ -501,12 +476,12 @@ Do not reference specific image data — it will not survive compaction.`,
   // -----------------------------------------------------------------------
   // Layer 5: System Prompt Injection — inform the model about image budget
   // -----------------------------------------------------------------------
-  const chatSystemTransform: Hooks["experimental.chat.system.transform"] = async (_input, output) => {
+  readonly chatSystemTransform: NonNullable<Hooks["experimental.chat.system.transform"]> = async (_input, output) => {
     try {
-      if (sessionImageCount === 0) return;
+      if (this.sessionImageCount === 0) return;
       if (!output.system) return; // Guard against unexpected hook shape
 
-      const remaining = Math.max(0, limits.maxContextImages - sessionImageCount);
+      const remaining = Math.max(0, this.limits.maxContextImages - this.sessionImageCount);
       const warningLevel =
         remaining === 0 ? "CRITICAL" :
         remaining <= 3 ? "WARNING" :
@@ -514,120 +489,147 @@ Do not reference specific image data — it will not survive compaction.`,
 
       let guidance: string;
       if (remaining === 0) {
-        guidance = `You have used all ${limits.maxContextImages} of your image budget. New screenshots are being saved to disk but blocked from context. **Before taking action, explain to the user:** the session can be compacted to free up image capacity. This replaces the full conversation history with a shorter summary — key findings and observations are preserved, but the exact back-and-forth and old image data are removed. Ask if they'd like to proceed. Only call media_guard_compact if they agree.`;
+        guidance = `You have used all ${this.limits.maxContextImages} of your image budget. New screenshots are being saved to disk but blocked from context. **Before taking action, explain to the user:** the session can be compacted to free up image capacity. This replaces the full conversation history with a shorter summary — key findings and observations are preserved, but the exact back-and-forth and old image data are removed. Ask if they'd like to proceed. Only call media_guard_compact if they agree.`;
       } else if (remaining <= 3) {
         guidance = `You are approaching the image budget. **Inform the user** that ${remaining} image${remaining === 1 ? ' remains' : 's remain'} before new screenshots will be blocked. To free up capacity, the session can be compacted — this replaces the full conversation history with a shorter summary and removes old image data. The user's key findings and observations are preserved, but the exact back-and-forth is lost. Let the user decide whether to keep going or compact now.`;
       } else {
         guidance = `Image budget is healthy. No action needed.`;
       }
 
-      const totalTokens = sessionImageTokens + sessionTextTokens;
-      const totalPct = contextWindowTokens > 0
-        ? ((totalTokens / contextWindowTokens) * 100).toFixed(1)
+      const totalTokens = this.sessionImageTokens + this.sessionTextTokens;
+      const totalPct = this.contextWindowTokens > 0
+        ? ((totalTokens / this.contextWindowTokens) * 100).toFixed(1)
         : "?";
-      const imagePct = contextWindowTokens > 0
-        ? ((sessionImageTokens / contextWindowTokens) * 100).toFixed(1)
+      const imagePct = this.contextWindowTokens > 0
+        ? ((this.sessionImageTokens / this.contextWindowTokens) * 100).toFixed(1)
         : "?";
 
       output.system.push(
         `## Media Guard [${warningLevel}]
-Images in session: ${sessionImageCount}/${limits.maxContextImages} (${remaining} remaining)
-Context usage: ~${totalTokens.toLocaleString()}/${(contextWindowTokens / 1000).toFixed(0)}K tokens (${totalPct}%) — images: ~${sessionImageTokens.toLocaleString()} (${imagePct}%), text: ~${sessionTextTokens.toLocaleString()}
+Images in session: ${this.sessionImageCount}/${this.limits.maxContextImages} (${remaining} remaining)
+Context usage: ~${totalTokens.toLocaleString()}/${(this.contextWindowTokens / 1000).toFixed(0)}K tokens (${totalPct}%) — images: ~${this.sessionImageTokens.toLocaleString()} (${imagePct}%), text: ~${this.sessionTextTokens.toLocaleString()}
 ${guidance}`,
       );
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      log("error", `System prompt injection failed: ${errMsg}`);
+      this.log("error", `System prompt injection failed: ${errMsg}`);
     }
   };
 
   // -----------------------------------------------------------------------
   // Compact tool — triggers session compaction and resets image counter
   // -----------------------------------------------------------------------
-  const compactTool = tool({
-    description:
-      "Free up image capacity by resetting the budget and compacting the session. Only call after explaining to the user that compaction will summarize the conversation and remove old images.",
-    args: {},
-    async execute(_args: Record<string, never>, context: ToolContext): Promise<string> {
-      const previousCount = sessionImageCount;
-      const previousTokens = sessionImageTokens;
-      sessionImageCount = 0;
-      sessionImageTokens = 0;
-      // Note: sessionTextTokens is NOT reset here — Layer 3 will re-scan
-      // on the next API call and set the correct value. Resetting it would
-      // cause the system prompt to show 0 text tokens for one turn.
+  createCompactTool(): ToolDefinition {
+    return tool({
+      description:
+        "Free up image capacity by resetting the budget and compacting the session. Only call after explaining to the user that compaction will summarize the conversation and remove old images.",
+      args: {},
+      execute: async (_args: Record<string, never>, context: ToolContext): Promise<string> => {
+        const previousCount = this.sessionImageCount;
+        this.sessionImageCount = 0;
+        this.sessionImageTokens = 0;
+        // Note: sessionTextTokens is NOT reset here — Layer 3 will re-scan
+        // on the next API call and set the correct value. Resetting it would
+        // cause the system prompt to show 0 text tokens for one turn.
 
-      // Schedule deferred compaction — will fire when the session goes idle
-      // (after this tool returns and the model finishes its response).
-      pendingCompactions.add(context.sessionID);
-      log("info", `Image counter reset from ${previousCount} to 0. Compaction scheduled for session ${context.sessionID}.`);
+        // Schedule deferred compaction — will fire when the session goes idle
+        // (after this tool returns and the model finishes its response).
+        this.pendingCompactions.add(context.sessionID);
+        this.log("info", `Image counter reset from ${previousCount} to 0. Compaction scheduled for session ${context.sessionID}.`);
 
-      return [
-        `Image budget freed (was ${previousCount}/${limits.maxContextImages} images used, now 0/${limits.maxContextImages}).`,
-        "",
-        "The session will be automatically compacted after this response — the conversation will be",
-        "summarized and old images removed. Key observations from screenshots will be preserved.",
-        "New screenshots will work normally again.",
-      ].join("\n");
-    },
-  });
+        return [
+          `Image budget freed (was ${previousCount}/${this.limits.maxContextImages} images used, now 0/${this.limits.maxContextImages}).`,
+          "",
+          "The session will be automatically compacted after this response — the conversation will be",
+          "summarized and old images removed. Key observations from screenshots will be preserved.",
+          "New screenshots will work normally again.",
+        ].join("\n");
+      },
+    });
+  }
+
+  // -----------------------------------------------------------------------
+  // Event handler: Deferred compaction
+  // -----------------------------------------------------------------------
+  // When the compact tool is called, it sets pendingCompactionSessionID.
+  // When the session goes idle (model finished responding, tool calls done),
+  // this handler triggers session.summarize() to actually compact the session.
+  // This avoids the deadlock from calling summarize() inside a tool.
+  readonly eventHandler: NonNullable<Hooks["event"]> = async (input) => {
+    if (input.event.type !== "session.idle") return;
+    const sessionID = input.event.properties.sessionID;
+    if (!this.pendingCompactions.has(sessionID)) return;
+
+    // Clear before async work — if summarize() fails or hangs, we don't want
+    // every future idle event to retry the failed compaction indefinitely.
+    this.pendingCompactions.delete(sessionID);
+
+    try {
+      // Resolve model from config for the summarize API
+      const configResult = await this.ctx.client.config.get();
+      const modelStr = configResult.data?.model;
+      if (!modelStr || !modelStr.includes("/")) {
+        this.log("warn", "Deferred compaction: could not resolve model from config. Skipping.");
+        return;
+      }
+      // OpenCode config stores the model as "providerID/modelID" (e.g., "anthropic/claude-opus-4-6").
+      // The summarize API requires these as separate parameters.
+      const slashIdx = modelStr.indexOf("/");
+      const providerID = modelStr.slice(0, slashIdx);
+      const modelID = modelStr.slice(slashIdx + 1);
+
+      this.log("info", `Deferred compaction triggered for session ${sessionID} (${providerID}/${modelID}).`);
+      const result = await this.ctx.client.session.summarize({
+        path: { id: sessionID },
+        body: { providerID, modelID },
+      });
+      if (result.error) {
+        this.log("error", `Deferred compaction failed: ${JSON.stringify(result.error)}`);
+      } else {
+        this.log("info", `Deferred compaction completed for session ${sessionID}.`);
+      }
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.log("error", `Deferred compaction failed: ${errMsg}`);
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Factory function — public API
+// ---------------------------------------------------------------------------
+
+/**
+ * Create the media protection hook handlers and tools.
+ *
+ * @param ctx - Plugin context from the `init` callback.
+ * @param limits - Resolved provider limits (call `resolveLimits()` once at init).
+ * @returns Hooks for the plugin system and tools for the tool registry.
+ */
+export function createMediaProtection(
+  ctx: PluginInput,
+  limits: ResolvedLimits,
+): MediaProtectionResult {
+  const log: LogFn = (level, message) => {
+    void ctx.client.app.log({
+      body: { service: "media-guard", level, message },
+    });
+  };
+
+  const guard = new MediaGuard(ctx, limits, log);
 
   return {
     hooks: {
-      "tool.execute.before": toolExecuteBefore,
-      "tool.execute.after": toolExecuteAfter,
-      "experimental.chat.messages.transform": chatMessagesTransform,
-      "experimental.chat.system.transform": chatSystemTransform,
-      "experimental.session.compacting": sessionCompacting,
+      "tool.execute.before": guard.toolExecuteBefore,
+      "tool.execute.after": guard.toolExecuteAfter,
+      "experimental.chat.messages.transform": guard.chatMessagesTransform,
+      "experimental.chat.system.transform": guard.chatSystemTransform,
+      "experimental.session.compacting": guard.sessionCompacting,
     },
     tools: {
-      media_guard_compact: compactTool,
+      media_guard_compact: guard.createCompactTool(),
     },
-    // -----------------------------------------------------------------------
-    // Event handler: Deferred compaction
-    // -----------------------------------------------------------------------
-    // When the compact tool is called, it sets pendingCompactionSessionID.
-    // When the session goes idle (model finished responding, tool calls done),
-    // this handler triggers session.summarize() to actually compact the session.
-    // This avoids the deadlock from calling summarize() inside a tool.
-    event: async (input) => {
-      if (input.event.type !== "session.idle") return;
-      const sessionID = input.event.properties.sessionID;
-      if (!pendingCompactions.has(sessionID)) return;
-
-      // Clear before async work — if summarize() fails or hangs, we don't want
-      // every future idle event to retry the failed compaction indefinitely.
-      pendingCompactions.delete(sessionID);
-
-      try {
-        // Resolve model from config for the summarize API
-        const configResult = await ctx.client.config.get();
-        const modelStr = configResult.data?.model;
-        if (!modelStr || !modelStr.includes("/")) {
-          log("warn", "Deferred compaction: could not resolve model from config. Skipping.");
-          return;
-        }
-        // OpenCode config stores the model as "providerID/modelID" (e.g., "anthropic/claude-opus-4-6").
-        // The summarize API requires these as separate parameters.
-        const slashIdx = modelStr.indexOf("/");
-        const providerID = modelStr.slice(0, slashIdx);
-        const modelID = modelStr.slice(slashIdx + 1);
-
-        log("info", `Deferred compaction triggered for session ${sessionID} (${providerID}/${modelID}).`);
-        const result = await ctx.client.session.summarize({
-          path: { id: sessionID },
-          body: { providerID, modelID },
-        });
-        if (result.error) {
-          log("error", `Deferred compaction failed: ${JSON.stringify(result.error)}`);
-        } else {
-          log("info", `Deferred compaction completed for session ${sessionID}.`);
-        }
-      } catch (err: unknown) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        log("error", `Deferred compaction failed: ${errMsg}`);
-      }
-    },
+    event: guard.eventHandler,
   };
 }
 

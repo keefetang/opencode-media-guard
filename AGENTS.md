@@ -6,20 +6,18 @@ An OpenCode plugin that enforces Anthropic's image API limits (dimensions, byte 
 
 ## Architecture
 
-Single module (`media-protection.ts`) implements five plugin hooks, one custom tool, and one event handler. Shared utilities handle dimension extraction (`image-utils.ts`), limit resolution (`provider-limits.ts`), and token counting (`tokenizer.ts`).
+`MediaGuard` class (`media-protection.ts`) encapsulates session state and implements five plugin hooks as arrow-function properties (preserving `this` binding when destructured into the hooks object). One custom tool and one event handler are also class members. Stateless helpers (image processing, file saving, limit checking) remain module-level functions. Shared utilities handle dimension extraction (`image-utils.ts`) and limit resolution (`provider-limits.ts`).
 
-Entry point: `src/index.ts` exports a plugin function that registers all hooks, tools, and the event handler.
+Entry point: `src/index.ts` exports a plugin function that resolves limits once and instantiates `MediaGuard` via the `createMediaProtection` factory.
 
 ## Source Files
 
 | File | Lines | Purpose |
 |------|-------|---------|
 | `src/index.ts` | ~30 | Plugin entry point -- resolves limits, wires hooks/tools/events |
-| `src/media-protection.ts` | ~800 | Layers 1-5, compact tool, session.idle event handler |
+| `src/media-protection.ts` | ~810 | MediaGuard class (layers 1-5, compact tool, event handler) + stateless helpers |
 | `src/image-utils.ts` | ~140 | Dimension extraction from base64 data URLs via `image-size` |
 | `src/provider-limits.ts` | ~130 | Anthropic limits, env var overrides, `ResolvedLimits` and `LogFn` types |
-| `src/tokenizer.ts` | ~240 | Zero-dependency BPE tokenizer using Claude's published vocabulary (2023) |
-| `src/claude-bpe.json` | 680KB | Claude's BPE vocabulary (from `@anthropic-ai/tokenizer` v0.0.4, July 2023) |
 
 ## Plugin Hooks
 
@@ -50,7 +48,7 @@ Listens for `session.idle` events. When the compact tool has been called, fires 
 - Oversized/blocked images saved to `~/opencode-media-guard/media-guard-<timestamp>-<random>-<tool>.<ext>`
 - Never silently swallow errors. All hooks wrapped in try/catch. Use `client.app.log()` for diagnostics.
 - Layer 2 modifications persist (tool.execute.after supports mutation). Layer 3 is read-only (platform limitation).
-- Tokenizer is approximate (2023 vocabulary), display-only. No enforcement depends on token counts.
+- Token counting uses chars/4 heuristic (display-only). No enforcement depends on token counts.
 - `sessionImageCount` only increases via Layer 3 sync (never decreases). Only the compact tool resets it.
 - Dimension threshold uses `>=` (greater than or equal) for the multi-image 2000px limit. Since `sessionImageCount` is pre-increment at check time, `>= 20` correctly applies the stricter limit to the 21st image (when count is still 20).
 - Pending compactions tracked via `Set<string>` to handle concurrent sessions.
@@ -85,5 +83,4 @@ opencode --print-logs --log-level DEBUG
 - `experimental.chat.system.transform`: undocumented but confirmed working.
 - `session.summarize()` deadlocks when called synchronously from a tool. Workaround: deferred via `session.idle`.
 - Chrome DevTools MCP fullPage screenshots of very long pages save to a temp file -- image data never reaches plugin hooks.
-- WeakMap token cache produces 0 hits (OpenCode creates fresh objects per hook call). Needs content-hash cache or removal in v0.2.0.
-- Tokenizer vocabulary is from July 2023 -- may not exactly match current Claude models.
+- WeakMap token cache produced 0 hits (OpenCode creates fresh objects per hook call). Removed in v0.2.0; replaced tokenizer with chars/4 heuristic.
