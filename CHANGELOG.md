@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
+## [0.2.1] — 2026-05-16
+
+### Added
+- 108 tests across 3 files (provider-limits, image-utils, media-protection)
+- CI and publish workflows now run `bun test`
+
+### Changed
+- Updated devDeps: bun-types ^1.3.14, typescript ^6.0.3
+- Standardized .gitignore, switched lockfile from package-lock.json to bun.lock
+- AGENTS.md references shared plugin SDK doc
+
 ## [0.2.0] - 2026-05-16
 
 ### Changed

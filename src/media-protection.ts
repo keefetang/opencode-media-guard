@@ -807,3 +807,17 @@ function formatBytes(bytes: number): string {
   }
   return `${bytes}B`;
 }
+
+// ---------------------------------------------------------------------------
+// @internal — exported for testing only. Not part of the public API.
+// ---------------------------------------------------------------------------
+
+/** @internal */ export { estimateTokens as _estimateTokens };
+/** @internal */ export { imageTokensFromDims as _imageTokensFromDims };
+/** @internal */ export { isScreenshotTool as _isScreenshotTool };
+/** @internal */ export { mimeToExtension as _mimeToExtension };
+/** @internal */ export { sanitizeToolName as _sanitizeToolName };
+/** @internal */ export { findDataUrlsInString as _findDataUrlsInString };
+/** @internal */ export { estimateBase64Bytes as _estimateBase64Bytes };
+/** @internal */ export { formatBytes as _formatBytes };
+/** @internal */ export { formatTimestamp as _formatTimestamp };

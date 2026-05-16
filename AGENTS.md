@@ -84,3 +84,5 @@ opencode --print-logs --log-level DEBUG
 - `session.summarize()` deadlocks when called synchronously from a tool. Workaround: deferred via `session.idle`.
 - Chrome DevTools MCP fullPage screenshots of very long pages save to a temp file -- image data never reaches plugin hooks.
 - WeakMap token cache produced 0 hits (OpenCode creates fresh objects per hook call). Removed in v0.2.0; replaced tokenizer with chars/4 heuristic.
+
+See `~/.config/opencode/context/opencode-plugins.md` for SDK reference and cross-plugin conventions.
